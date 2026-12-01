@@ -1,0 +1,55 @@
+name: Freelancehunt monitor
+
+on:
+  schedule:
+    # GitHub Actions не поддерживает cron чаще 5 минут.
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: freelancehunt-monitor
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check RSS and send new projects
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python monitor.py --once
+
+      - name: Save seen.json
+        if: always()
+        run: |
+          set -e
+          if git diff --quiet -- seen.json; then
+            echo "seen.json не изменился"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add seen.json
+          git commit -m "chore: update seen projects [skip ci]"
+
+          for attempt in 1 2 3; do
+            if git push; then
+              break
+            fi
+            git pull --rebase --autostash
+          done

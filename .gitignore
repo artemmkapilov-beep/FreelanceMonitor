@@ -1,0 +1,9 @@
+# Секреты — только локально, на GitHub они задаются через Secrets.
+config.py
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+seen.json.tmp
