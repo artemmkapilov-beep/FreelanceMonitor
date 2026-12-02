@@ -65,6 +65,7 @@ TARGET_CATEGORIES = {
     "дизайн сайтов",
     "разработка ботов",
     "парсинг данных",
+    "прикладное программирование",
 }
 
 # Стоп-слова.
@@ -124,7 +125,7 @@ LATIN_STOP_PATTERNS = {
 FIGMA_PATTERN = re.compile(r"(?<![a-z])figma(?![a-z])")
 
 # Проверка HTML-страницы заказа перед отправкой.
-MAX_BIDS = int(os.getenv("MAX_BIDS", "15"))
+MAX_BIDS = int(os.getenv("MAX_BIDS", "35"))
 PAGE_STOP_WORDS = (
     "shopify",
     "wordpress",
