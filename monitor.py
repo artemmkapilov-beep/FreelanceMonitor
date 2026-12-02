@@ -5,10 +5,12 @@
 
 Что делает:
   1. Раз в 2 минуты читает RSS Freelancehunt.
-  2. Оставляет заказы из категорий "Создание сайта под ключ" и "HTML и CSS верстка".
+  2. Оставляет заказы из целевых категорий (сайты, верстка, веб-программирование,
+     дизайн сайтов, боты, парсинг).
   3. Выбрасывает заказы со стоп-словами в заголовке/описании.
-  4. Присылает новые заказы в Telegram (название, бюджет, описание, ссылка).
-  5. Помнит отправленные ID в seen.json.
+  4. Перед отправкой проверяет HTML-страницу заказа: количество ставок и теги.
+  5. Присылает новые заказы в Telegram (название, бюджет, описание, ссылка).
+  6. Помнит отправленные ID в seen.json.
 
 Запуск:
     python monitor.py              # цикл, проверка каждые 120 секунд
@@ -61,6 +63,8 @@ TARGET_CATEGORIES = {
     "html/css верстка",
     "веб-программирование",
     "дизайн сайтов",
+    "разработка ботов",
+    "парсинг данных",
 }
 
 # Стоп-слова.
@@ -119,7 +123,39 @@ LATIN_STOP_PATTERNS = {
 }
 FIGMA_PATTERN = re.compile(r"(?<![a-z])figma(?![a-z])")
 
+# Проверка HTML-страницы заказа перед отправкой.
+MAX_BIDS = int(os.getenv("MAX_BIDS", "15"))
+PAGE_STOP_WORDS = (
+    "shopify",
+    "wordpress",
+    "wp",
+    "tilda",
+    "bitrix",
+    "opencart",
+    "php",
+    "figma",
+)
+
 USER_AGENT = "Mozilla/5.0 (compatible; FreelancehuntMonitor/1.0)"
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+PAGE_HEADERS = {
+    "User-Agent": BROWSER_USER_AGENT,
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,*/*;q=0.8"
+    ),
+    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": "https://freelancehunt.com/projects",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-User": "?1",
+}
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
 
 BUDGET_RE = re.compile(
@@ -130,6 +166,31 @@ BUDGET_RE = re.compile(
 PROJECT_ID_RE = re.compile(r"/project/[^/]+/(\d+)\.html")
 FALLBACK_ID_RE = re.compile(r"/(\d+)\.html")
 TAG_RE = re.compile(r"<[^>]{1,200}>")
+
+# Разбор HTML-страницы проекта.
+JSON_LD_RE = re.compile(
+    r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>',
+    re.DOTALL,
+)
+ACTIVE_BIDS_TAB_RE = re.compile(r'id="tab-active_bids".*?</a>', re.DOTALL)
+BID_COUNTER_RE = re.compile(
+    r'badge--counter[^>]*>\s*([\d\s]+)\s*<', re.DOTALL
+)
+TAGS_SECTION_RE = re.compile(
+    r'<h2[^>]*class="[^"]*widget-title[^"]*"[^>]*>\s*Теги\s*</h2>'
+    r"(.*?)</section>",
+    re.DOTALL,
+)
+BADGE_RE = re.compile(
+    r'<span[^>]*class="[^"]*badge[^"]*"[^>]*>(.*?)</span>', re.DOTALL
+)
+H1_RE = re.compile(
+    r'<h1[^>]*class="[^"]*assignment-title[^"]*"[^>]*>(.*?)</h1>',
+    re.DOTALL,
+)
+META_DESCRIPTION_RE = re.compile(
+    r'<meta\s+name="description"\s+content="(.*?)"', re.DOTALL
+)
 
 CURRENCY_MAP = {
     "UAH": "грн",
@@ -232,6 +293,24 @@ def find_stop_word(
     return None
 
 
+def find_page_stop_word(
+    text: str, categories: list[str] | None = None
+) -> str | None:
+    """Стоп-слова для HTML-страницы заказа (уже, чем общий список)."""
+    lowered = text.casefold()
+
+    for word in PAGE_STOP_WORDS:
+        if word == FIGMA_WORD:
+            continue
+        pattern = LATIN_STOP_PATTERNS.get(word)
+        if pattern is not None and pattern.search(lowered):
+            return word
+
+    if FIGMA_PATTERN.search(lowered) and not _is_layout_task(lowered, categories):
+        return "figma (дизайн без верстки)"
+    return None
+
+
 def load_credentials() -> tuple[str, str]:
     """Сначала переменные окружения (GitHub Secrets), потом локальный config.py."""
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -301,6 +380,146 @@ def fetch_items() -> list[dict]:
 def is_target_category(item: dict) -> bool:
     categories = {category.casefold() for category in item["categories"]}
     return bool(categories & TARGET_CATEGORIES)
+
+
+# ----------------------------- HTML-страница заказа -------------------------
+
+
+def fetch_project_page(link: str) -> str:
+    request = urllib.request.Request(link, headers=PAGE_HEADERS)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return response.read().decode("utf-8", "replace")
+
+
+def fetch_project_page_with_retries(link: str, attempts: int = 3) -> str | None:
+    last_error = "неизвестная ошибка"
+
+    for attempt in range(1, attempts + 1):
+        try:
+            return fetch_project_page(link)
+        except urllib.error.HTTPError as exc:
+            last_error = f"HTTP {exc.code}"
+            if exc.code == 404:
+                break
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_error = str(exc)
+
+        if attempt < attempts:
+            delay = 2 ** attempt
+            log.warning(
+                "Страница %s: %s, повтор через %s сек. (%s/%s)",
+                link,
+                last_error,
+                delay,
+                attempt,
+                attempts,
+            )
+            time.sleep(delay)
+
+    log.warning("Не удалось загрузить страницу %s: %s", link, last_error)
+    return None
+
+
+def parse_tags(page_html: str) -> list[str]:
+    section = TAGS_SECTION_RE.search(page_html)
+    if not section:
+        return []
+
+    tags = []
+    for raw_tag in BADGE_RE.findall(section.group(1)):
+        tag = clean_text(raw_tag)
+        if tag:
+            tags.append(tag)
+    return list(dict.fromkeys(tags))
+
+
+def parse_project_page(page_html: str) -> dict:
+    title = ""
+    description = ""
+    offer_count: int | None = None
+
+    for block in JSON_LD_RE.findall(page_html):
+        try:
+            data = json.loads(block)
+        except json.JSONDecodeError:
+            continue
+
+        objects = data if isinstance(data, list) else [data]
+        for obj in objects:
+            if not isinstance(obj, dict) or obj.get("@type") != "Product":
+                continue
+
+            title = str(obj.get("name") or title)
+            description = str(obj.get("description") or description)
+            offers = obj.get("offers")
+            if isinstance(offers, dict):
+                try:
+                    offer_count = int(str(offers.get("offerCount", "")).strip())
+                except (TypeError, ValueError):
+                    pass
+
+    if not title:
+        match = H1_RE.search(page_html)
+        if match:
+            title = clean_text(match.group(1))
+
+    if not description:
+        match = META_DESCRIPTION_RE.search(page_html)
+        if match:
+            description = clean_text(match.group(1))
+
+    bids: int | None = None
+    bids_tab = ACTIVE_BIDS_TAB_RE.search(page_html)
+    if bids_tab:
+        count_match = BID_COUNTER_RE.search(bids_tab.group(0))
+        if count_match:
+            digits = re.sub(r"\D", "", count_match.group(1))
+            if digits:
+                bids = int(digits)
+    if bids is None:
+        bids = offer_count if offer_count is not None else 0
+
+    return {
+        "title": title,
+        "description": description,
+        "tags": parse_tags(page_html),
+        "bids": bids,
+    }
+
+
+def check_project_page(item: dict) -> dict | None:
+    """Проверяет ставки и теги на странице. None — страницу не удалось загрузить."""
+    page_html = fetch_project_page_with_retries(item["link"])
+    if page_html is None:
+        return None
+
+    page = parse_project_page(page_html)
+    page_text = "\n".join(
+        [page["title"], page["description"], " ".join(page["tags"])]
+    )
+
+    stop_word = find_page_stop_word(page_text, item["categories"])
+    if page["bids"] > MAX_BIDS:
+        return {
+            "allowed": False,
+            "reason": f"ставок {page['bids']} (больше {MAX_BIDS})",
+            "bids": page["bids"],
+            "tags": page["tags"],
+        }
+    if stop_word:
+        return {
+            "allowed": False,
+            "reason": f"стоп-слово на странице «{stop_word}»",
+            "bids": page["bids"],
+            "tags": page["tags"],
+        }
+
+    return {
+        "allowed": True,
+        "reason": "",
+        "bids": page["bids"],
+        "tags": page["tags"],
+    }
 
 
 # ----------------------------- Telegram ------------------------------------
@@ -508,6 +727,39 @@ def run_once(token: str, chat_id: str, dry_run: bool = False) -> None:
                 seen_set.add(item["id"])
                 save_seen(seen)
             continue
+
+        page_result = check_project_page(item)
+        if page_result is None:
+            log.warning(
+                "Пропуск #%s «%s»: не удалось проверить HTML-страницу, "
+                "повторю на следующем цикле",
+                item["id"],
+                item["title"],
+            )
+            continue
+
+        if not page_result["allowed"]:
+            tags_text = ", ".join(page_result["tags"]) or "нет"
+            log.info(
+                "Пропуск #%s «%s»: %s; теги: %s",
+                item["id"],
+                item["title"],
+                page_result["reason"],
+                tags_text,
+            )
+            if not dry_run:
+                seen.append(item["id"])
+                seen_set.add(item["id"])
+                save_seen(seen)
+            continue
+
+        tags_text = ", ".join(page_result["tags"]) or "нет"
+        log.info(
+            "Проверка #%s: ставок %s, теги: %s",
+            item["id"],
+            page_result["bids"],
+            tags_text,
+        )
 
         message = format_message(item)
 
